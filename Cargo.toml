@@ -16,7 +16,9 @@ pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
 pg_test = []
 
 [dependencies]
+axum = "0.8"
 pgrx = "=0.20.1"
+tokio = { version = "1", features = ["rt", "net", "sync", "time"] }
 
 [dev-dependencies]
 pgrx-tests = "=0.20.1"
