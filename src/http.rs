@@ -1,23 +1,20 @@
-use crate::db::DbClient;
+use crate::db::{DbClient, HttpRequest, HttpResponse};
 use crate::templates;
 use axum::{
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, FromRequest, Multipart, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::{get, post},
     Form, Router,
 };
-use minijinja::context;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 pub const DEFAULT_ADDR: &str = "127.0.0.1:8080";
-const SESSION_COOKIE: &str = "pg_session";
-const SESSION_MAX_AGE_SECS: u64 = 60 * 60 * 24 * 7;
+const MAX_UPLOAD_BODY_BYTES: usize = 6 * 1024 * 1024;
 
 pub struct HttpServer {
     shutdown_tx: Option<oneshot::Sender<()>>,
@@ -90,13 +87,10 @@ fn run_runtime(
 
         let _ = ready_tx.send(Ok(()));
 
+        // All routing is delegated to `site_code.routes` via `site_code.handle_request`.
         let app = Router::new()
-            .route("/", get(index))
-            .route("/signup", get(signup_page).post(signup_submit))
-            .route("/login", get(login_page).post(login_submit))
-            .route("/logout", post(logout_submit))
-            .route("/assets/{*path}", get(serve_asset))
-            .route("/health", get(health))
+            .fallback(handle_request)
+            .layer(DefaultBodyLimit::max(MAX_UPLOAD_BODY_BYTES))
             .with_state(db);
 
         let _ = axum::serve(listener, app)
@@ -107,205 +101,129 @@ fn run_runtime(
     });
 }
 
-fn read_session_cookie(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
-    let prefix = format!("{SESSION_COOKIE}=");
+fn parse_cookies(headers: &HeaderMap) -> Map<String, Value> {
+    let mut map = Map::new();
+    let Some(raw) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) else {
+        return map;
+    };
     for part in raw.split(';') {
-        if let Some(val) = part.trim().strip_prefix(&prefix) {
-            if !val.is_empty() {
-                return Some(val.to_string());
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if !k.is_empty() {
+                map.insert(k.trim().to_string(), Value::String(v.trim().to_string()));
             }
         }
     }
-    None
+    map
 }
 
-async fn current_user(db: &DbClient, headers: &HeaderMap) -> Value {
-    let Some(token) = read_session_cookie(headers) else {
-        return Value::Null;
+async fn handle_request(
+    State(db): State<DbClient>,
+    Query(query): Query<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    let method = req.method().as_str().to_string();
+    let path = req.uri().path().to_string();
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let cookies = parse_cookies(req.headers());
+
+    let mut form_map = Map::new();
+    let mut file_content_type = String::new();
+    let mut file_bytes = Vec::new();
+
+    if content_type.starts_with("multipart/form-data") {
+        if let Ok(mut multipart) = Multipart::from_request(req, &db).await {
+            while let Ok(Some(field)) = multipart.next_field().await {
+                let Some(name) = field.name().map(str::to_string) else {
+                    continue;
+                };
+                if field.file_name().is_some() {
+                    let ct = field.content_type().unwrap_or_default().to_string();
+                    if let Ok(bytes) = field.bytes().await {
+                        if !bytes.is_empty() && file_bytes.is_empty() {
+                            file_content_type = ct;
+                            file_bytes = bytes.to_vec();
+                        }
+                    }
+                } else if let Ok(text) = field.text().await {
+                    form_map.insert(name, Value::String(text));
+                }
+            }
+        }
+    } else if content_type.starts_with("application/x-www-form-urlencoded") {
+        if let Ok(Form(fields)) = Form::<HashMap<String, String>>::from_request(req, &db).await {
+            for (k, v) in fields {
+                form_map.insert(k, Value::String(v));
+            }
+        }
+    }
+
+    let db_req = HttpRequest {
+        method,
+        path,
+        query_json: serde_json::to_string(&query).unwrap_or_else(|_| "{}".to_string()),
+        cookies_json: serde_json::to_string(&cookies).unwrap_or_else(|_| "{}".to_string()),
+        form_json: serde_json::to_string(&form_map).unwrap_or_else(|_| "{}".to_string()),
+        file_content_type,
+        file_bytes,
     };
-    db.call_json_read("SELECT site_code.auth_current_user($1)::text", vec![token])
-        .await
-        .unwrap_or(Value::Null)
-}
 
-async fn render_page<S: Serialize>(db: &DbClient, name: &str, ctx: S) -> Response {
-    let loaded = match db.load_templates().await {
-        Ok(t) => t,
+    let db_res = match db.dispatch(db_req).await {
+        Ok(res) => res,
         Err(err) => {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                format!("Failed to load site_code.templates (did you run \\i db/site.sql?): {err}"),
+                format!("site_code.handle_request failed (did you run \\i db/site.sql?): {err}"),
             )
                 .into_response();
         }
     };
 
-    match templates::render(&loaded, name, ctx) {
-        Ok(html) => Html(html).into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
-    }
+    build_response(&db, db_res).await
 }
 
-fn redirect_with_cookie(location: &str, cookie: &str) -> Response {
-    let mut res = Redirect::to(location).into_response();
-    if let Ok(val) = HeaderValue::from_str(cookie) {
-        res.headers_mut().insert(header::SET_COOKIE, val);
+async fn build_response(db: &DbClient, db_res: HttpResponse) -> Response {
+    let status = StatusCode::from_u16(db_res.status).unwrap_or(StatusCode::OK);
+
+    let mut res = match db_res.kind.as_str() {
+        "template" => {
+            let loaded = match db.load_templates().await {
+                Ok(t) => t,
+                Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+            };
+            let name = db_res.template_name.as_deref().unwrap_or("home.html");
+            match templates::render(&loaded, name, db_res.ctx) {
+                Ok(html) => (status, Html(html)).into_response(),
+                Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+            }
+        }
+        "redirect" => {
+            let target = db_res.location.as_deref().unwrap_or("/");
+            Redirect::to(target).into_response()
+        }
+        "binary" => (status, db_res.body_bytes).into_response(),
+        _ => (status, db_res.body_text.unwrap_or_default()).into_response(),
+    };
+
+    if let Some(ct) = db_res.content_type {
+        if let Ok(val) = HeaderValue::from_str(&ct) {
+            res.headers_mut().insert(header::CONTENT_TYPE, val);
+        }
     }
+    if let Some(cookie) = db_res.set_cookie {
+        if let Ok(val) = HeaderValue::from_str(&cookie) {
+            res.headers_mut().insert(header::SET_COOKIE, val);
+        }
+    }
+    if let Some(cc) = db_res.cache_control {
+        if let Ok(val) = HeaderValue::from_str(&cc) {
+            res.headers_mut().insert(header::CACHE_CONTROL, val);
+        }
+    }
+
     res
-}
-
-async fn index(State(db): State<DbClient>, headers: HeaderMap) -> Response {
-    let user = current_user(&db, &headers).await;
-    let info = match db.server_info().await {
-        Ok(info) => info,
-        Err(err) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, format!("SPI error: {err}")).into_response();
-        }
-    };
-
-    render_page(
-        &db,
-        "home.html",
-        context! { current_user => user, info => info },
-    )
-    .await
-}
-
-#[derive(Deserialize)]
-struct SignupForm {
-    email: String,
-    handle: String,
-    display_name: String,
-    password: String,
-}
-
-async fn signup_page(State(db): State<DbClient>, headers: HeaderMap) -> Response {
-    if !current_user(&db, &headers).await.is_null() {
-        return Redirect::to("/").into_response();
-    }
-    render_page(&db, "signup.html", context! { current_user => Value::Null }).await
-}
-
-async fn signup_submit(State(db): State<DbClient>, Form(form): Form<SignupForm>) -> Response {
-    let res = match db
-        .call_json_write(
-            "SELECT site_code.auth_signup($1, $2, $3, $4)::text",
-            vec![
-                form.email.clone(),
-                form.handle.clone(),
-                form.display_name.clone(),
-                form.password,
-            ],
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
-    };
-
-    if res.get("ok").and_then(Value::as_bool) == Some(true) {
-        if let Some(token) = res.get("token").and_then(Value::as_str) {
-            let cookie = format!(
-                "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_MAX_AGE_SECS}"
-            );
-            return redirect_with_cookie("/", &cookie);
-        }
-    }
-
-    let error = res
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or("Signup failed.");
-
-    render_page(
-        &db,
-        "signup.html",
-        context! {
-            current_user => Value::Null,
-            error => error,
-            email => form.email,
-            handle => form.handle,
-            display_name => form.display_name,
-        },
-    )
-    .await
-}
-
-#[derive(Deserialize)]
-struct LoginForm {
-    email: String,
-    password: String,
-}
-
-async fn login_page(State(db): State<DbClient>, headers: HeaderMap) -> Response {
-    if !current_user(&db, &headers).await.is_null() {
-        return Redirect::to("/").into_response();
-    }
-    render_page(&db, "login.html", context! { current_user => Value::Null }).await
-}
-
-async fn login_submit(State(db): State<DbClient>, Form(form): Form<LoginForm>) -> Response {
-    let res = match db
-        .call_json_write(
-            "SELECT site_code.auth_login($1, $2)::text",
-            vec![form.email.clone(), form.password],
-        )
-        .await
-    {
-        Ok(v) => v,
-        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
-    };
-
-    if res.get("ok").and_then(Value::as_bool) == Some(true) {
-        if let Some(token) = res.get("token").and_then(Value::as_str) {
-            let cookie = format!(
-                "{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_MAX_AGE_SECS}"
-            );
-            return redirect_with_cookie("/", &cookie);
-        }
-    }
-
-    let error = res
-        .get("error")
-        .and_then(Value::as_str)
-        .unwrap_or("Invalid email or password.");
-
-    render_page(
-        &db,
-        "login.html",
-        context! {
-            current_user => Value::Null,
-            error => error,
-            email => form.email,
-        },
-    )
-    .await
-}
-
-async fn logout_submit(State(db): State<DbClient>, headers: HeaderMap) -> Response {
-    if let Some(token) = read_session_cookie(&headers) {
-        let _ = db
-            .call_json_write("SELECT site_code.auth_logout($1)::text", vec![token])
-            .await;
-    }
-    let clear = format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
-    redirect_with_cookie("/login", &clear)
-}
-
-async fn serve_asset(State(db): State<DbClient>, Path(path): Path<String>) -> impl IntoResponse {
-    match db.get_asset(path).await {
-        Ok(Some(asset)) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, asset.content_type)],
-            asset.body,
-        )
-            .into_response(),
-        Ok(None) => (StatusCode::NOT_FOUND, "asset not found").into_response(),
-        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
-    }
-}
-
-async fn health() -> &'static str {
-    "ok"
 }

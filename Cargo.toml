@@ -16,7 +16,7 @@ pg19 = ["pgrx/pg19", "pgrx-tests/pg19"]
 pg_test = []
 
 [dependencies]
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 minijinja = "2"
 pgrx = "=0.20.1"
 serde = { version = "1", features = ["derive"] }

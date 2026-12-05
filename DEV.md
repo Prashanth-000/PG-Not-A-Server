@@ -87,30 +87,27 @@ Because the background worker connects to the `pg_server` database and must be r
    cargo pgrx run pg17
    ```
 
-5. **Restore the database schemas and website UI (`db/site.sql`):**
+5. **Restore the database schemas, routes, functions, and UI (`db/site.sql`):**
    Inside the `psql` session opened by `cargo pgrx run pg17`:
    ```sql
    \i db/site.sql
    ```
-   This creates `site_code` and `site_data` and seeds `site_code.templates` + `site_code.assets`. Because it uses `IF NOT EXISTS` and `ON CONFLICT DO UPDATE`, you can re-run `\i db/site.sql` anytime to sync UI updates without affecting `site_data`.
+   This enables `pgcrypto`, creates `site_code` and `site_data`, and loads all routes, PL/pgSQL handlers, templates, and CSS. Because it is idempotent, re-running `\i db/site.sql` deploys new routes, logic, or UI changes live without recompiling Rust or restarting PostgreSQL.
 
 ---
 
 ## 4. Verification Checklist
 
 ### In Browser
-- `http://127.0.0.1:8080/` — SSR HTML rendered by MiniJinja from `site_code.templates` with live SPI data
-- `http://127.0.0.1:8080/assets/style.css` — CSS served directly from `site_code.assets`
+- `http://127.0.0.1:8080/` — Main feed (`All` / `Following`)
+- `http://127.0.0.1:8080/signup` & `/login` — Account signup & login
+- `http://127.0.0.1:8080/assets/style.css` — CSS served from `site_code.assets`
 - `http://127.0.0.1:8080/health` — returns `ok`
 
 ### In `psql`
 ```sql
-CREATE EXTENSION IF NOT EXISTS pg_server;
-SELECT hello_pg_server();
-
-SELECT pid, backend_type, datname
-FROM pg_stat_activity
-WHERE backend_type = 'pg_server';
+SELECT method, pattern, handler_fn FROM site_code.routes ORDER BY priority, pattern;
+SELECT pid, backend_type, datname FROM pg_stat_activity WHERE backend_type = 'pg_server';
 ```
 
 ### Live PostgreSQL Logs
@@ -148,14 +145,14 @@ LOG:  pg_server listening on http://127.0.0.1:8080 (db: 'pg_server')
    Keep `panic = "unwind"` in `Cargo.toml` and `#[pg_guard]` on all C entrypoints so Rust panics convert into PostgreSQL errors instead of crashing the cluster.
 4. **Clean shutdown:**
    Use `BackgroundWorker::wait_latch(...)` (never `std::thread::sleep`) on the worker's main thread so `SIGTERM` triggers immediate graceful shutdown of the HTTP server.
-5. **No hardcoded HTML/CSS in Rust:**
-   Keep all UI templates in `site_code.templates` and static frontend files in `site_code.assets` via `db/site.sql`. Use parameterized SPI queries (`$1`, `$2`, ...) for all user-supplied input.
+5. **Keep Rust generic:**
+   Do not add application routes, SQL queries, or HTML/CSS in Rust. Register new routes in `site_code.routes` with matching PL/pgSQL handlers, templates, and assets inside `db/site.sql`.
 
 ---
 
 ## 7. Troubleshooting
 
-### `Failed to load site_code.templates` (`503 Service Unavailable`)
+### `site_code.handle_request failed` (`503 Service Unavailable`)
 **Cause:** `db/site.sql` has not been loaded into the `pg_server` database yet.
 **Fix:** Run `\i db/site.sql` inside `psql` (no restart needed) and refresh the browser.
 

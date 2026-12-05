@@ -1,25 +1,35 @@
 use pgrx::bgworkers::BackgroundWorker;
 use pgrx::prelude::*;
 use pgrx::spi::SpiHeapTupleData;
-use serde::Serialize;
 use serde_json::Value;
 use std::panic::AssertUnwindSafe;
 use tokio::sync::{mpsc, oneshot};
 
 type DbJob = Box<dyn FnOnce() + Send + 'static>;
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ServerInfo {
-    pub database: String,
-    pub version: String,
-    pub now: String,
-    pub active_connections: i64,
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: String,
+    pub path: String,
+    pub query_json: String,
+    pub cookies_json: String,
+    pub form_json: String,
+    pub file_content_type: String,
+    pub file_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
-pub struct Asset {
-    pub content_type: String,
-    pub body: String,
+pub struct HttpResponse {
+    pub kind: String,
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub location: Option<String>,
+    pub set_cookie: Option<String>,
+    pub cache_control: Option<String>,
+    pub template_name: Option<String>,
+    pub ctx: Value,
+    pub body_text: Option<String>,
+    pub body_bytes: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -65,13 +75,47 @@ fn col_opt_str(row: &SpiHeapTupleData<'_>, ordinal: usize) -> Result<Option<Stri
         .map_err(|err| err.to_string())
 }
 
-fn col_i64(row: &SpiHeapTupleData<'_>, ordinal: usize) -> Result<i64, String> {
+fn col_i32(row: &SpiHeapTupleData<'_>, ordinal: usize) -> Result<i32, String> {
     row.get_datum_by_ordinal(ordinal)
         .map_err(|err| err.to_string())?
-        .value::<i64>()
+        .value::<i32>()
         .map_err(|err| err.to_string())
-        .map(|opt| opt.unwrap_or(0))
+        .map(|opt| opt.unwrap_or(200))
 }
+
+fn col_bytes(row: &SpiHeapTupleData<'_>, ordinal: usize) -> Result<Vec<u8>, String> {
+    row.get_datum_by_ordinal(ordinal)
+        .map_err(|err| err.to_string())?
+        .value::<Vec<u8>>()
+        .map_err(|err| err.to_string())
+        .map(|opt| opt.unwrap_or_default())
+}
+
+fn parse_response_row(row: &SpiHeapTupleData<'_>) -> Result<HttpResponse, String> {
+    let status = u16::try_from(col_i32(row, 2)?).unwrap_or(200);
+    let ctx = match col_opt_str(row, 8)? {
+        Some(raw) => serde_json::from_str(&raw).map_err(|err| err.to_string())?,
+        None => Value::Null,
+    };
+
+    Ok(HttpResponse {
+        kind: col_str(row, 1)?,
+        status,
+        content_type: col_opt_str(row, 3)?,
+        location: col_opt_str(row, 4)?,
+        set_cookie: col_opt_str(row, 5)?,
+        cache_control: col_opt_str(row, 6)?,
+        template_name: col_opt_str(row, 7)?,
+        ctx,
+        body_text: col_opt_str(row, 9)?,
+        body_bytes: col_bytes(row, 10)?,
+    })
+}
+
+const DISPATCH_SQL: &str = "SELECT
+    kind, status, content_type, location, set_cookie,
+    cache_control, template_name, ctx::text, body_text, body_bytes
+FROM site_code.handle_request($1, $2, $3, $4, $5, $6, $7)";
 
 impl DbClient {
     async fn execute<F, T>(&self, f: F) -> Result<T, String>
@@ -93,31 +137,29 @@ impl DbClient {
             .map_err(|_| "database worker dropped reply".to_string())?
     }
 
-    pub async fn server_info(&self) -> Result<ServerInfo, String> {
-        self.execute(|| {
-            Spi::connect(|client| {
+    pub async fn dispatch(&self, req: HttpRequest) -> Result<HttpResponse, String> {
+        self.execute(move || {
+            Spi::connect_mut(|client| {
                 let mut rows = client
-                    .select(
-                        "SELECT
-                            current_database()::text,
-                            version(),
-                            now()::text,
-                            (SELECT count(*)::bigint FROM pg_stat_activity)",
-                        None,
-                        &[],
+                    .update(
+                        DISPATCH_SQL,
+                        Some(1),
+                        &[
+                            req.method.into(),
+                            req.path.into(),
+                            req.query_json.into(),
+                            req.cookies_json.into(),
+                            req.form_json.into(),
+                            req.file_content_type.into(),
+                            req.file_bytes.into(),
+                        ],
                     )
                     .map_err(|err| err.to_string())?;
 
                 let row = rows
                     .next()
-                    .ok_or_else(|| "no server info row returned".to_string())?;
-
-                Ok(ServerInfo {
-                    database: col_str(&row, 1)?,
-                    version: col_str(&row, 2)?,
-                    now: col_str(&row, 3)?,
-                    active_connections: col_i64(&row, 4)?,
-                })
+                    .ok_or_else(|| "site_code.handle_request returned no row".to_string())?;
+                parse_response_row(&row)
             })
         })
         .await
@@ -135,85 +177,6 @@ impl DbClient {
                     out.push((col_str(&row, 1)?, col_str(&row, 2)?));
                 }
                 Ok(out)
-            })
-        })
-        .await
-    }
-
-    pub async fn get_asset(&self, path: String) -> Result<Option<Asset>, String> {
-        self.execute(move || {
-            Spi::connect(|client| {
-                let mut rows = client
-                    .select(
-                        "SELECT content_type, body FROM site_code.assets WHERE path = $1",
-                        Some(1),
-                        &[path.into()],
-                    )
-                    .map_err(|err| err.to_string())?;
-
-                let Some(row) = rows.next() else {
-                    return Ok(None);
-                };
-
-                let mut content_type = col_str(&row, 1)?;
-                if content_type.is_empty() {
-                    content_type = "application/octet-stream".to_string();
-                }
-
-                Ok(Some(Asset {
-                    content_type,
-                    body: col_str(&row, 2)?,
-                }))
-            })
-        })
-        .await
-    }
-
-    /// Invokes a read-only PostgreSQL function returning JSON/JSONB cast to text.
-    pub async fn call_json_read(
-        &self,
-        sql: &'static str,
-        args: Vec<String>,
-    ) -> Result<Value, String> {
-        self.execute(move || {
-            Spi::connect(|client| {
-                let datums: Vec<_> = args.iter().map(|s| s.as_str().into()).collect();
-                let mut rows = client
-                    .select(sql, Some(1), &datums)
-                    .map_err(|err| err.to_string())?;
-
-                let Some(row) = rows.next() else {
-                    return Ok(Value::Null);
-                };
-                let Some(raw) = col_opt_str(&row, 1)? else {
-                    return Ok(Value::Null);
-                };
-                serde_json::from_str(&raw).map_err(|err| err.to_string())
-            })
-        })
-        .await
-    }
-
-    /// Invokes a mutating PostgreSQL function (INSERT/UPDATE/DELETE) returning JSON/JSONB cast to text.
-    pub async fn call_json_write(
-        &self,
-        sql: &'static str,
-        args: Vec<String>,
-    ) -> Result<Value, String> {
-        self.execute(move || {
-            Spi::connect_mut(|client| {
-                let datums: Vec<_> = args.iter().map(|s| s.as_str().into()).collect();
-                let mut rows = client
-                    .update(sql, Some(1), &datums)
-                    .map_err(|err| err.to_string())?;
-
-                let Some(row) = rows.next() else {
-                    return Ok(Value::Null);
-                };
-                let Some(raw) = col_opt_str(&row, 1)? else {
-                    return Ok(Value::Null);
-                };
-                serde_json::from_str(&raw).map_err(|err| err.to_string())
             })
         })
         .await
