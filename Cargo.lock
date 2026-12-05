@@ -605,6 +605,7 @@ dependencies = [
  "pgrx",
  "pgrx-tests",
  "serde",
+ "serde_json",
  "tokio",
 ]
 

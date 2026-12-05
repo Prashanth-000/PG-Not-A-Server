@@ -1,6 +1,8 @@
 use pgrx::bgworkers::BackgroundWorker;
 use pgrx::prelude::*;
+use pgrx::spi::SpiHeapTupleData;
 use serde::Serialize;
+use serde_json::Value;
 use std::panic::AssertUnwindSafe;
 use tokio::sync::{mpsc, oneshot};
 
@@ -48,6 +50,29 @@ impl DbWorker {
     }
 }
 
+fn col_str(row: &SpiHeapTupleData<'_>, ordinal: usize) -> Result<String, String> {
+    row.get_datum_by_ordinal(ordinal)
+        .map_err(|err| err.to_string())?
+        .value::<String>()
+        .map_err(|err| err.to_string())
+        .map(|opt| opt.unwrap_or_default())
+}
+
+fn col_opt_str(row: &SpiHeapTupleData<'_>, ordinal: usize) -> Result<Option<String>, String> {
+    row.get_datum_by_ordinal(ordinal)
+        .map_err(|err| err.to_string())?
+        .value::<String>()
+        .map_err(|err| err.to_string())
+}
+
+fn col_i64(row: &SpiHeapTupleData<'_>, ordinal: usize) -> Result<i64, String> {
+    row.get_datum_by_ordinal(ordinal)
+        .map_err(|err| err.to_string())?
+        .value::<i64>()
+        .map_err(|err| err.to_string())
+        .map(|opt| opt.unwrap_or(0))
+}
+
 impl DbClient {
     async fn execute<F, T>(&self, f: F) -> Result<T, String>
     where
@@ -87,36 +112,11 @@ impl DbClient {
                     .next()
                     .ok_or_else(|| "no server info row returned".to_string())?;
 
-                let database = row
-                    .get_datum_by_ordinal(1)
-                    .map_err(|err| err.to_string())?
-                    .value::<String>()
-                    .map_err(|err| err.to_string())?
-                    .unwrap_or_default();
-                let version = row
-                    .get_datum_by_ordinal(2)
-                    .map_err(|err| err.to_string())?
-                    .value::<String>()
-                    .map_err(|err| err.to_string())?
-                    .unwrap_or_default();
-                let now = row
-                    .get_datum_by_ordinal(3)
-                    .map_err(|err| err.to_string())?
-                    .value::<String>()
-                    .map_err(|err| err.to_string())?
-                    .unwrap_or_default();
-                let active_connections = row
-                    .get_datum_by_ordinal(4)
-                    .map_err(|err| err.to_string())?
-                    .value::<i64>()
-                    .map_err(|err| err.to_string())?
-                    .unwrap_or(0);
-
                 Ok(ServerInfo {
-                    database,
-                    version,
-                    now,
-                    active_connections,
+                    database: col_str(&row, 1)?,
+                    version: col_str(&row, 2)?,
+                    now: col_str(&row, 3)?,
+                    active_connections: col_i64(&row, 4)?,
                 })
             })
         })
@@ -132,19 +132,7 @@ impl DbClient {
 
                 let mut out = Vec::new();
                 for row in rows {
-                    let name = row
-                        .get_datum_by_ordinal(1)
-                        .map_err(|err| err.to_string())?
-                        .value::<String>()
-                        .map_err(|err| err.to_string())?
-                        .unwrap_or_default();
-                    let body = row
-                        .get_datum_by_ordinal(2)
-                        .map_err(|err| err.to_string())?
-                        .value::<String>()
-                        .map_err(|err| err.to_string())?
-                        .unwrap_or_default();
-                    out.push((name, body));
+                    out.push((col_str(&row, 1)?, col_str(&row, 2)?));
                 }
                 Ok(out)
             })
@@ -167,20 +155,65 @@ impl DbClient {
                     return Ok(None);
                 };
 
-                let content_type = row
-                    .get_datum_by_ordinal(1)
-                    .map_err(|err| err.to_string())?
-                    .value::<String>()
-                    .map_err(|err| err.to_string())?
-                    .unwrap_or_else(|| "application/octet-stream".to_string());
-                let body = row
-                    .get_datum_by_ordinal(2)
-                    .map_err(|err| err.to_string())?
-                    .value::<String>()
-                    .map_err(|err| err.to_string())?
-                    .unwrap_or_default();
+                let mut content_type = col_str(&row, 1)?;
+                if content_type.is_empty() {
+                    content_type = "application/octet-stream".to_string();
+                }
 
-                Ok(Some(Asset { content_type, body }))
+                Ok(Some(Asset {
+                    content_type,
+                    body: col_str(&row, 2)?,
+                }))
+            })
+        })
+        .await
+    }
+
+    /// Invokes a read-only PostgreSQL function returning JSON/JSONB cast to text.
+    pub async fn call_json_read(
+        &self,
+        sql: &'static str,
+        args: Vec<String>,
+    ) -> Result<Value, String> {
+        self.execute(move || {
+            Spi::connect(|client| {
+                let datums: Vec<_> = args.iter().map(|s| s.as_str().into()).collect();
+                let mut rows = client
+                    .select(sql, Some(1), &datums)
+                    .map_err(|err| err.to_string())?;
+
+                let Some(row) = rows.next() else {
+                    return Ok(Value::Null);
+                };
+                let Some(raw) = col_opt_str(&row, 1)? else {
+                    return Ok(Value::Null);
+                };
+                serde_json::from_str(&raw).map_err(|err| err.to_string())
+            })
+        })
+        .await
+    }
+
+    /// Invokes a mutating PostgreSQL function (INSERT/UPDATE/DELETE) returning JSON/JSONB cast to text.
+    pub async fn call_json_write(
+        &self,
+        sql: &'static str,
+        args: Vec<String>,
+    ) -> Result<Value, String> {
+        self.execute(move || {
+            Spi::connect_mut(|client| {
+                let datums: Vec<_> = args.iter().map(|s| s.as_str().into()).collect();
+                let mut rows = client
+                    .update(sql, Some(1), &datums)
+                    .map_err(|err| err.to_string())?;
+
+                let Some(row) = rows.next() else {
+                    return Ok(Value::Null);
+                };
+                let Some(raw) = col_opt_str(&row, 1)? else {
+                    return Ok(Value::Null);
+                };
+                serde_json::from_str(&raw).map_err(|err| err.to_string())
             })
         })
         .await
