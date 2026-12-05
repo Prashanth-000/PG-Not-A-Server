@@ -87,12 +87,20 @@ Because the background worker connects to the `pg_server` database and must be r
    cargo pgrx run pg17
    ```
 
+5. **Restore the database schemas and website UI (`db/site.sql`):**
+   Inside the `psql` session opened by `cargo pgrx run pg17`:
+   ```sql
+   \i db/site.sql
+   ```
+   This creates `site_code` and `site_data` and seeds `site_code.templates` + `site_code.assets`. Because it uses `IF NOT EXISTS` and `ON CONFLICT DO UPDATE`, you can re-run `\i db/site.sql` anytime to sync UI updates without affecting `site_data`.
+
 ---
 
 ## 4. Verification Checklist
 
 ### In Browser
-- `http://127.0.0.1:8080/` — HTML page served by Axum inside PostgreSQL
+- `http://127.0.0.1:8080/` — SSR HTML rendered by MiniJinja from `site_code.templates` with live SPI data
+- `http://127.0.0.1:8080/assets/style.css` — CSS served directly from `site_code.assets`
 - `http://127.0.0.1:8080/health` — returns `ok`
 
 ### In `psql`
@@ -124,6 +132,8 @@ LOG:  pg_server listening on http://127.0.0.1:8080 (db: 'pg_server')
 | Run Rust / `#[pg_test]` suite | `cargo pgrx test pg17` |
 | Stop managed PG 17 instance | `cargo pgrx stop pg17` |
 | Check PG status | `cargo pgrx status` |
+| Restore / sync website UI & schemas (`psql`) | `\i db/site.sql` |
+| Export only `site_code` schema | `pg_dump -d pg_server -n site_code > site_code_backup.sql` |
 | Fast syntax/type check (in VS DevShell) | `cargo check` |
 
 ---
@@ -138,10 +148,20 @@ LOG:  pg_server listening on http://127.0.0.1:8080 (db: 'pg_server')
    Keep `panic = "unwind"` in `Cargo.toml` and `#[pg_guard]` on all C entrypoints so Rust panics convert into PostgreSQL errors instead of crashing the cluster.
 4. **Clean shutdown:**
    Use `BackgroundWorker::wait_latch(...)` (never `std::thread::sleep`) on the worker's main thread so `SIGTERM` triggers immediate graceful shutdown of the HTTP server.
+5. **No hardcoded HTML/CSS in Rust:**
+   Keep all UI templates in `site_code.templates` and static frontend files in `site_code.assets` via `db/site.sql`. Use parameterized SPI queries (`$1`, `$2`, ...) for all user-supplied input.
 
 ---
 
 ## 7. Troubleshooting
+
+### `Failed to load site_code.templates` (`503 Service Unavailable`)
+**Cause:** `db/site.sql` has not been loaded into the `pg_server` database yet.
+**Fix:** Run `\i db/site.sql` inside `psql` (no restart needed) and refresh the browser.
+
+### Slow rebuilds (`pgrx-pg-sys` recompiling on every run)
+**Cause:** `rust-analyzer` (running outside VS DevShell) and `cargo pgrx run` share `target/` with different environment variables, invalidating the compiled PostgreSQL bindings cache.
+**Fix:** `.vscode/settings.json` sets `"rust-analyzer.cargo.targetDir": true` to isolate `rust-analyzer` into `target/rust-analyzer`. Keep running `cargo pgrx run pg17` from the same VS DevShell terminal so incremental builds stay around ~2–4 seconds.
 
 ### `fatal error: 'crtdefs.h' file not found`
 **Cause:** `clang.exe` ran in a plain PowerShell without MSVC `INCLUDE` paths.

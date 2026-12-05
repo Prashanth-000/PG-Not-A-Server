@@ -16,13 +16,21 @@ Browser ──HTTP──▶ Backend Server ──TCP/SQL──▶ PostgreSQL
 Browser ──HTTP──▶ PostgreSQL (pg_server Rust extension + Axum + SPI)
 ```
 
-By running an Axum HTTP server inside a PostgreSQL background worker (`bgworker`) and querying data through PostgreSQL's Server Programming Interface (SPI), `pg_server` eliminates the separate application tier and network round-trips between the web server and database.
+By running an Axum HTTP server inside a PostgreSQL background worker (`bgworker`), storing all HTML templates and CSS assets inside the `site_code` schema, and querying application data from `site_data` via PostgreSQL's Server Programming Interface (SPI), `pg_server` eliminates both the separate application tier and static web server.
+
+### Database Schema Split
+
+- **`site_code`** — Website code (`site_code.templates` for MiniJinja HTML blueprints, `site_code.assets` for static CSS/JS served at `/assets/*`).
+- **`site_data`** — Application and user data (accounts, sessions, posts, media, comments, likes, follows).
+
+Both schemas and the full website UI are restored idempotently from a single file: [`db/site.sql`](db/site.sql).
 
 ## Tech Stack
 
 - **Language:** Rust
 - **PostgreSQL Extension Framework:** [`pgrx`](https://github.com/pgcentralfoundation/pgrx) (`0.20.1`)
 - **HTTP Server:** [`axum`](https://github.com/tokio-rs/axum) + [`tokio`](https://tokio.rs/)
+- **Template Engine (SSR):** [`minijinja`](https://docs.rs/minijinja)
 - **Database:** PostgreSQL 17+
 
 ## Roadmap
@@ -30,8 +38,9 @@ By running an Axum HTTP server inside a PostgreSQL background worker (`bgworker`
 - [x] Core `pgrx` extension scaffold (`pg_server`) with SQL entrypoint (`hello_pg_server()`)
 - [x] PostgreSQL Background Worker (`bgworker`) lifecycle integration
 - [x] Embedded Rust HTTP server (Axum) serving HTML responses on `127.0.0.1:8080`
-- [ ] In-process SQL execution via SPI
-- [ ] Database-backed routing and HTML template rendering
+- [x] In-process SQL execution via SPI (`src/db.rs` channel bridge)
+- [x] Database-stored HTML/CSS (`site_code` schema) & single restore script (`db/site.sql`)
+- [ ] Mini-Twitter app (`site_data` schema: auth, text & image posts, likes, nested comments, follows, feed)
 
 ## Prerequisites
 
@@ -64,9 +73,15 @@ For full environment installation, `postgresql.conf` details, contributor rules,
    cargo pgrx run pg17
    ```
 
-4. Open **`http://127.0.0.1:8080`** in your browser (or `/health`).
+4. Inside `psql`, restore the schemas, templates, and CSS from `db/site.sql`:
 
-5. Inside `psql`, you can also verify the extension and worker:
+   ```sql
+   \i db/site.sql
+   ```
+
+5. Open **`http://127.0.0.1:8080`** in your browser (or `/health`).
+
+6. Optional verification inside `psql`:
 
    ```sql
    CREATE EXTENSION IF NOT EXISTS pg_server;
@@ -78,11 +93,15 @@ For full environment installation, `postgresql.conf` details, contributor rules,
 
 ```text
 pgServer/
-├── Cargo.toml         # Crate, pgrx, and Axum dependencies
+├── Cargo.toml         # Crate, pgrx, Axum, and MiniJinja dependencies
 ├── DEV.md             # Full developer setup, config, and troubleshooting guide
 ├── pg_server.control  # PostgreSQL extension manifest
+├── db/
+│   └── site.sql       # Single idempotent restore script (site_code + site_data)
 └── src/
     ├── lib.rs         # Extension entrypoints (_PG_init) and SQL functions
     ├── worker.rs      # PostgreSQL background worker lifecycle
+    ├── db.rs          # Thread-safe channel bridge for in-process SPI queries
+    ├── templates.rs   # Runtime MiniJinja SSR renderer
     └── http.rs        # Embedded Axum HTTP server and routes
 ```

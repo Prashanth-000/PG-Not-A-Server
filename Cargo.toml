@@ -17,7 +17,9 @@ pg_test = []
 
 [dependencies]
 axum = "0.8"
+minijinja = "2"
 pgrx = "=0.20.1"
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt", "net", "sync", "time"] }
 
 [dev-dependencies]

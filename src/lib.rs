@@ -1,4 +1,6 @@
+mod db;
 mod http;
+mod templates;
 mod worker;
 
 use pgrx::prelude::*;
