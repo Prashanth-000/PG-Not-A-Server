@@ -1631,17 +1631,25 @@ $$;
 CREATE OR REPLACE FUNCTION site_code.session_cookie(p_token TEXT)
 RETURNS TEXT
 LANGUAGE sql
-IMMUTABLE
+STABLE
 AS $$
-    SELECT 'pg_session=' || p_token || '; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800';
+    SELECT CASE
+        WHEN current_setting('pg_server.secure_cookies', true) = 'on'
+        THEN 'pg_session=' || p_token || '; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=604800'
+        ELSE 'pg_session=' || p_token || '; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800'
+    END;
 $$;
 
 CREATE OR REPLACE FUNCTION site_code.clear_session_cookie()
 RETURNS TEXT
 LANGUAGE sql
-IMMUTABLE
+STABLE
 AS $$
-    SELECT 'pg_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0';
+    SELECT CASE
+        WHEN current_setting('pg_server.secure_cookies', true) = 'on'
+        THEN 'pg_session=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0'
+        ELSE 'pg_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'
+    END;
 $$;
 
 -- Route handlers

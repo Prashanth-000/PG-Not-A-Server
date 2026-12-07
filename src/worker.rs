@@ -4,8 +4,26 @@ use pgrx::bgworkers::*;
 use pgrx::prelude::*;
 use std::time::Duration;
 
-const WORKER_DB: &str = "pg_server";
+const DEFAULT_WORKER_DB: &str = "pg_server";
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+fn worker_db() -> String {
+    std::env::var("PG_SERVER_DB").unwrap_or_else(|_| DEFAULT_WORKER_DB.to_string())
+}
+
+fn listen_addr() -> String {
+    if let Ok(addr) = std::env::var("PG_SERVER_ADDR") {
+        if !addr.trim().is_empty() {
+            return addr;
+        }
+    }
+    if let Ok(port) = std::env::var("PORT") {
+        if !port.trim().is_empty() {
+            return format!("0.0.0.0:{}", port.trim());
+        }
+    }
+    http::DEFAULT_ADDR.to_string()
+}
 
 pub fn register() {
     BackgroundWorkerBuilder::new("pg_server")
@@ -19,18 +37,17 @@ pub fn register() {
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn pg_server_worker_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
-    BackgroundWorker::connect_worker_to_spi(Some(WORKER_DB), None);
+
+    let db_name = worker_db();
+    let addr = listen_addr();
+    BackgroundWorker::connect_worker_to_spi(Some(&db_name), None);
 
     let (db_client, mut db_worker) = db::channel();
 
     // Never call Postgres/pgrx APIs from the HTTP thread; report startup errors back here.
-    let server = match start_http(db_client) {
+    let server = match start_http(&addr, db_client) {
         Ok(server) => {
-            log!(
-                "pg_server listening on http://{} (db: '{}')",
-                http::DEFAULT_ADDR,
-                WORKER_DB
-            );
+            log!("pg_server listening on http://{} (db: '{}')", addr, db_name);
             server
         }
         Err(err) => {
@@ -51,6 +68,6 @@ pub extern "C-unwind" fn pg_server_worker_main(_arg: pg_sys::Datum) {
     server.stop();
 }
 
-fn start_http(db: DbClient) -> Result<HttpServer, String> {
-    HttpServer::start(http::DEFAULT_ADDR, db)
+fn start_http(addr: &str, db: DbClient) -> Result<HttpServer, String> {
+    HttpServer::start(addr, db)
 }
