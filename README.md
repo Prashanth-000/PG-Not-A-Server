@@ -95,15 +95,37 @@ For full environment installation, `postgresql.conf` details, contributor rules,
    \i db/site.sql
    ```
 
-5. Open **`http://127.0.0.1:8080`** in your browser.
+5. *(Optional)* Load the 1,000-user demo dataset with sample `BYTEA` photos:
+
+   ```sql
+   \i db/seed_demo.sql
+   ```
+
+6. Open **`http://127.0.0.1:8080`** in your browser.
+
+### Docker / Cloud Hosting
+
+A multi-stage [`Dockerfile`](Dockerfile) builds `pg_server.so` against PostgreSQL 17, initializes the database automatically, and exposes only the embedded HTTP port (TCP `5432` is disabled):
+
+```powershell
+docker build -t pg-not-a-server .
+docker run --rm -p 10000:10000 -e SECURE_COOKIES=false pg-not-a-server
+```
+
+Pushes to `main` automatically build and publish `ghcr.io/prashanth-000/pg-not-a-server:latest` via GitHub Actions, which can be deployed directly on container hosts such as Render (with `/health` as the health check path).
 
 ## Project Structure
 
 ```text
 pgServer/
 ├── Cargo.toml         # Crate, pgrx, Axum, and MiniJinja dependencies
+├── Dockerfile         # Multi-stage Linux build & non-root PostgreSQL 17 runtime
 ├── DEV.md             # Full developer setup, config, and troubleshooting guide
 ├── pg_server.control  # PostgreSQL extension manifest
+├── .github/workflows/
+│   └── docker.yml     # CI/CD build and push to GitHub Container Registry
+├── docker/
+│   └── entrypoint.sh  # First-boot DB initialization & schema restore
 ├── db/
 │   ├── site.sql       # Single idempotent restore script (site_code + site_data)
 │   └── seed_demo.sql  # Optional 1,000-user demo dataset with BYTEA photos
